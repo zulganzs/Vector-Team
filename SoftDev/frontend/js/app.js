@@ -13,6 +13,9 @@ import {
     updateLastTimeUI, 
     updateFlameUI, 
     updatePumpUI,
+    updateAngleUI,
+    updateBuzzerUI,
+    updateNotifUI,
     updateStaleUI,
     updateHistoryUI,
     updateHistoryErrorUI,
@@ -34,8 +37,11 @@ async function poll() {
         if (data.esp_connected) {
             updateConnectionStatus(true, "Terhubung");
             updateConnectionUI(true, "Terhubung — data masuk");
-            updateFlameUI(data.flame);
+            updateFlameUI(data.flame, data.fire_angle);
+            updateAngleUI(data.flame, data.fire_angle);
             updatePumpUI(data.pump);
+            updateBuzzerUI(data.flame, data.buzzer);
+            updateNotifUI(data.flame, data.notif);
         } else {
             // Server reachable, ESP32 silent: grey out the cards instead of
             // presenting the last reading as live.

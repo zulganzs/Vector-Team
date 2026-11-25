@@ -19,10 +19,11 @@ export async function fetchSensorData() {
 
 /**
  * Fetches the historical sensor data from the backend.
- * @returns {Promise<Array>} Array of historical sensor data objects.
+ * @param {number} limit - How many of the newest readings to request.
+ * @returns {Promise<Array>} Array of historical sensor data objects, oldest first.
  */
-export async function fetchHistory() {
-    const response = await fetch(`${API_BASE_URL}/api/history`);
+export async function fetchHistory(limit = 30) {
+    const response = await fetch(`${API_BASE_URL}/api/history?limit=${limit}`);
     if (!response.ok) {
         throw response;
     }

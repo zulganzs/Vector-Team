@@ -264,6 +264,10 @@ main {
 .row[data-state="warn"] .row-detail {
   color: var(--pump-on);
 }
+.row[data-state="danger"] .row-value,
+.row[data-state="danger"] .row-detail {
+  color: var(--alert-text);
+}
 .row[data-state="stale"] .row-value {
   color: var(--ink-2);
 }
@@ -294,6 +298,16 @@ td.state-off {
 td.state-on {
   color: var(--ok-text);
   font-weight: 700;
+}
+.tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 6px;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  font-size: 0.75rem;
+  color: var(--ink-2);
+  vertical-align: middle;
 }
 td.cell-note {
   padding: 18px 0;
@@ -353,6 +367,13 @@ footer {
 }
 
 @media (max-width: 480px) {
+  table {
+    font-size: 0.82rem;
+  }
+  th,
+  td {
+    padding-right: 8px;
+  }
   .row {
     grid-template-columns: 1fr;
   }

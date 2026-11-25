@@ -15,7 +15,7 @@ app.use(express.json());
 // ============================================================
 // SQLITE DATABASE — persistent storage for sensor readings
 // ============================================================
-const DB_PATH = path.join(__dirname, 'database.db');
+const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'database.db');
 const db = new Database(DB_PATH);
 
 // Pragmas for safety + performance
@@ -48,6 +48,26 @@ db.exec(`
     ON connection_logs (timestamp DESC);
 `);
 
+// Columns added when the firmware started reporting fire angle, buzzer and
+// notification status. Older databases are upgraded in place on boot.
+// (ppm/adc/dist/water_pct stay in the table so existing rows are untouched,
+// but the API no longer reads or writes them.)
+const NEW_COLUMNS = {
+  fire_angle:  'INTEGER',                      // scanner angle at fire, NULL when no fire
+  buzzer:      'INTEGER NOT NULL DEFAULT 0',
+  notif:       'INTEGER NOT NULL DEFAULT 0',   // 0 none, 1 sending, 2 sent, 3 failed
+  backfilled:  'INTEGER NOT NULL DEFAULT 0',   // 1 = buffered offline, delivered late
+  received_at: 'TEXT'                          // when the server received it
+};
+const existingColumns = new Set(
+  db.prepare('PRAGMA table_info(sensor_readings)').all().map(c => c.name)
+);
+for (const [name, definition] of Object.entries(NEW_COLUMNS)) {
+  if (!existingColumns.has(name)) {
+    db.exec(`ALTER TABLE sensor_readings ADD COLUMN ${name} ${definition}`);
+  }
+}
+
 // ============================================================
 // CONFIG / CONSTANTS
 // ============================================================
@@ -56,41 +76,54 @@ db.exec(`
 // arrives within ESP_STALE_MS, we consider it disconnected.
 const ESP_STALE_MS = 10000;
 
-// History (last 100 readings returned by /api/history)
-const MAX_HISTORY = 100;
+// History returned by /api/history (default / hard cap per request)
+const DEFAULT_HISTORY = 100;
+const MAX_HISTORY = 500;
 
-// Persistence cap — keep only the last 1000 readings on disk
-const MAX_STORED_READINGS = 1000;
+// Persistence cap — keep only the newest readings on disk
+const MAX_STORED_READINGS = 20000;
 
-// Default "no data yet" response shape (matches original in-memory defaults)
+// One POST may carry a batch (the ESP32 flushes its offline buffer this way)
+const MAX_BATCH = 100;
+const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+// A reading older than this when it arrives was buffered while offline
+const BACKFILL_AFTER_MS = 5000;
+
+// Default "no data yet" response shape
 const DEFAULT_LATEST = Object.freeze({
-  ppm: 0,
-  adc: 0,
-  flame: 1,
-  dist: 0,
-  water_pct: 0,
+  flame: 0,
+  fire_angle: null,
   pump: 0,
-  timestamp: null
+  buzzer: 0,
+  notif: 0,
+  backfilled: 0,
+  timestamp: null,
+  received_at: null
 });
 
 // ============================================================
 // PREPARED STATEMENTS (compiled once, reused)
 // ============================================================
 
+const READING_COLUMNS =
+  'flame, fire_angle, pump, buzzer, notif, backfilled, timestamp, received_at';
+
 const stmtInsertReading = db.prepare(`
-  INSERT INTO sensor_readings (ppm, adc, flame, dist, water_pct, pump, timestamp)
-  VALUES (@ppm, @adc, @flame, @dist, @water_pct, @pump, @timestamp)
+  INSERT INTO sensor_readings
+    (flame, fire_angle, pump, buzzer, notif, backfilled, timestamp, received_at)
+  VALUES
+    (@flame, @fire_angle, @pump, @buzzer, @notif, @backfilled, @timestamp, @received_at)
 `);
 
 const stmtLatestReading = db.prepare(`
-  SELECT ppm, adc, flame, dist, water_pct, pump, timestamp
+  SELECT ${READING_COLUMNS}
   FROM sensor_readings
   ORDER BY id DESC
   LIMIT 1
 `);
 
 const stmtHistory = db.prepare(`
-  SELECT ppm, adc, flame, dist, water_pct, pump, timestamp
+  SELECT ${READING_COLUMNS}
   FROM sensor_readings
   ORDER BY id DESC
   LIMIT ?
@@ -118,37 +151,13 @@ const stmtInsertConnectionLog = db.prepare(`
 // DB HELPERS
 // ============================================================
 
-// Read the most recent row as a plain object matching the old API shape.
 function readLatestData() {
-  const row = stmtLatestReading.get();
-  if (!row) return { ...DEFAULT_LATEST };
-  return {
-    ppm: row.ppm,
-    adc: row.adc,
-    flame: row.flame,
-    dist: row.dist,
-    water_pct: row.water_pct,
-    pump: row.pump,
-    timestamp: row.timestamp
-  };
+  return stmtLatestReading.get() || { ...DEFAULT_LATEST };
 }
 
-function readHistory(limit = MAX_HISTORY) {
-  // stmtHistory returns rows newest-first; the old in-memory store
-  // returned rows oldest-first (push order). Preserve that contract.
-  const rows = stmtHistory.all(limit);
-  return rows
-    .slice()
-    .reverse()
-    .map(r => ({
-      ppm: r.ppm,
-      adc: r.adc,
-      flame: r.flame,
-      dist: r.dist,
-      water_pct: r.water_pct,
-      pump: r.pump,
-      timestamp: r.timestamp
-    }));
+// Oldest-first, so the dashboard can slice the tail for "newest N".
+function readHistory(limit = DEFAULT_HISTORY) {
+  return stmtHistory.all(limit).reverse();
 }
 
 function pruneOldReadingsIfNeeded() {
@@ -169,9 +178,13 @@ function pruneOldReadingsIfNeeded() {
 // ESP CONNECTION CHECK — uses latest reading timestamp from DB
 // ============================================================
 
+// Judged on when the server last heard from the device (received_at), not on
+// the reading's own time: a flushed offline backlog carries old timestamps
+// but proves the device is alive right now.
 function isEspConnected(latest) {
-  if (!latest || !latest.timestamp) return false;
-  const t = new Date(latest.timestamp).getTime();
+  const seen = latest && (latest.received_at || latest.timestamp);
+  if (!seen) return false;
+  const t = new Date(seen).getTime();
   if (Number.isNaN(t)) return false;
   return (Date.now() - t) < ESP_STALE_MS;
 }
@@ -193,36 +206,81 @@ function authenticate(req, res, next) {
 // ROUTES
 // ============================================================
 
-// ESP32 POSTs sensor data here
-app.post('/api/data', authenticate, (req, res) => {
-  const { ppm, adc, flame, dist, water_pct, pump } = req.body;
+// Turn one raw JSON item from the ESP32 into a DB row, or null if invalid.
+// `age_ms` is how long ago the ESP32 took the sample; the server derives the
+// real timestamp from it, so the device needs no synchronised clock.
+function parseReading(item, receivedAtMs) {
+  if (!item || typeof item !== 'object') return null;
 
-  // Validate required fields
-  if (ppm === undefined || flame === undefined || dist === undefined) {
-    return res.status(400).json({ error: 'Missing required sensor fields' });
+  const fireRaw = item.fire !== undefined ? item.fire : item.flame;
+  if (fireRaw === undefined) return null;
+
+  const flag = (v) => (Number(v) ? 1 : 0);
+  const fire = flag(fireRaw);
+
+  const angle = Number(item.angle);
+  const fireAngle = fire && Number.isFinite(angle) && angle >= 0 && angle <= 180
+    ? Math.round(angle)
+    : null;
+
+  const notif = Math.min(3, Math.max(0, parseInt(item.notif, 10) || 0));
+
+  let ageMs = Number(item.age_ms);
+  if (!Number.isFinite(ageMs) || ageMs < 0) ageMs = 0;
+  ageMs = Math.min(ageMs, MAX_AGE_MS);
+
+  return {
+    flame: fire,
+    fire_angle: fireAngle,
+    pump: flag(item.pump),
+    buzzer: flag(item.buzzer),
+    notif: fire ? notif : 0,
+    backfilled: ageMs > BACKFILL_AFTER_MS ? 1 : 0,
+    timestamp: new Date(receivedAtMs - ageMs).toISOString(),
+    received_at: new Date(receivedAtMs).toISOString(),
+    _age: ageMs
+  };
+}
+
+// ESP32 POSTs sensor data here: a single object, or {"readings": [...]}
+// when it is flushing readings buffered while offline.
+app.post('/api/data', authenticate, (req, res) => {
+  const body = req.body;
+  const items = Array.isArray(body && body.readings) ? body.readings : [body];
+
+  if (items.length === 0 || items.length > MAX_BATCH) {
+    return res.status(400).json({ error: `Batch must hold 1-${MAX_BATCH} readings` });
   }
 
-  const reading = {
-    ppm: parseFloat(ppm) || 0,
-    adc: parseInt(adc) || 0,
-    flame: parseInt(flame) ?? 1,
-    dist: parseFloat(dist) || 0,
-    water_pct: parseFloat(water_pct) || 0,
-    pump: parseInt(pump) || 0,
-    timestamp: new Date().toISOString()
-  };
+  const receivedAtMs = Date.now();
+  const readings = [];
+  for (const item of items) {
+    const reading = parseReading(item, receivedAtMs);
+    if (!reading) {
+      return res.status(400).json({ error: 'Each reading needs a "fire" field' });
+    }
+    readings.push(reading);
+  }
 
-  // Insert reading + connection log atomically, then prune if needed.
+  // Oldest first, so the newest reading is the last row inserted.
+  readings.sort((a, b) => b._age - a._age);
+
   db.transaction(() => {
-    stmtInsertReading.run(reading);
-    stmtInsertConnectionLog.run('online', reading.timestamp);
+    for (const { _age, ...row } of readings) stmtInsertReading.run(row);
+    stmtInsertConnectionLog.run('online', new Date(receivedAtMs).toISOString());
   })();
 
   pruneOldReadingsIfNeeded();
 
-  console.log(`[${reading.timestamp}] PPM=${reading.ppm} Flame=${reading.flame} Water=${reading.water_pct}% Pump=${reading.pump}`);
+  const last = readings[readings.length - 1];
+  const late = readings.filter(r => r.backfilled).length;
+  console.log(
+    `[${last.received_at}] +${readings.length} reading(s) (${late} backfilled) ` +
+    `Fire=${last.flame} Angle=${last.fire_angle} Pump=${last.pump} ` +
+    `Buzzer=${last.buzzer} Notif=${last.notif}`
+  );
 
-  res.json({ status: 'ok', received: reading });
+  res.json({ status: 'ok', stored: readings.length });
 });
 
 // Frontend GETs current data (public — no auth needed for dashboard)
@@ -231,9 +289,13 @@ app.get('/api/data', (req, res) => {
   res.json({ ...latest, esp_connected: isEspConnected(latest) });
 });
 
-// Get data history (last MAX_HISTORY readings, oldest-first)
+// Get data history (oldest-first, up to ?limit=)
 app.get('/api/history', (req, res) => {
-  res.json(readHistory(MAX_HISTORY));
+  const requested = parseInt(req.query.limit, 10);
+  const limit = Number.isFinite(requested)
+    ? Math.min(MAX_HISTORY, Math.max(1, requested))
+    : DEFAULT_HISTORY;
+  res.json(readHistory(limit));
 });
 
 // ESP connection status — frontend polls this to check if ESP32 is alive
@@ -241,7 +303,7 @@ app.get('/api/status', (req, res) => {
   const latest = readLatestData();
   res.json({
     esp_connected: isEspConnected(latest),
-    last_seen: latest.timestamp,
+    last_seen: latest.received_at || latest.timestamp,
     stale_threshold_ms: ESP_STALE_MS,
     uptime: process.uptime()
   });
@@ -254,7 +316,7 @@ app.get('/api/health', (req, res) => {
   res.json({
     status: 'online',
     uptime: process.uptime(),
-    lastUpdate: latest.timestamp,
+    lastUpdate: latest.received_at || latest.timestamp,
     readingsStored
   });
 });
@@ -269,13 +331,13 @@ if (fs.existsSync(FRONTEND_DIR)) app.use(express.static(FRONTEND_DIR));
 app.get('/', (req, res) => {
   res.json({
     name: 'KODE IoT Monitoring Backend',
-    version: '1.1.0',
+    version: '1.2.0',
     storage: 'sqlite',
     endpoints: {
-      'POST /api/data': 'ESP32 sends sensor data (requires x-api-key header)',
+      'POST /api/data': 'ESP32 sends one reading or {readings:[...]} (requires x-api-key header)',
       'GET  /api/data': 'Get latest sensor data (public)',
       'GET  /api/status': 'ESP connection status (public)',
-      'GET  /api/history': 'Get last 100 readings (public)',
+      'GET  /api/history': 'Get recent readings, ?limit=1-500, default 100 (public)',
       'GET  /api/health': 'Health check'
     }
   });

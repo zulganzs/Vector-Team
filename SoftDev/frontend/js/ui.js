@@ -48,7 +48,9 @@ export function updateLastTimeUI(timestamp) {
     }
 }
 
-export function updateFlameUI(flame) {
+const hasAngle = (angle) => Number.isFinite(angle);
+
+export function updateFlameUI(flame, angle) {
     if (flame === 0) {
         setCard("flame", {
             state: "safe",
@@ -61,7 +63,7 @@ export function updateFlameUI(flame) {
         setCard("flame", {
             state: "danger",
             value: "Ada api",
-            sub: "Flame sensor",
+            sub: hasAngle(angle) ? `Sudut api ${angle}°` : "Flame sensor",
             badge: "Sensor mendeteksi api",
         });
         // Visible in a background tab too.
@@ -87,6 +89,83 @@ export function updatePumpUI(pump) {
     }
 }
 
+export function updateAngleUI(flame, angle) {
+    if (flame === 0) {
+        setCard("angle", {
+            state: "safe",
+            value: "—",
+            sub: "Posisi scanner",
+            badge: "Tidak ada api",
+        });
+    } else if (hasAngle(angle)) {
+        setCard("angle", {
+            state: "danger",
+            value: `${angle}°`,
+            sub: "Posisi scanner",
+            badge: "Api terdeteksi di sudut ini",
+        });
+    } else {
+        setCard("angle", {
+            state: "danger",
+            value: "—",
+            sub: "Posisi scanner",
+            badge: "Sudut belum tercatat",
+        });
+    }
+}
+
+export function updateBuzzerUI(flame, buzzer) {
+    if (buzzer === 1) {
+        setCard("buzzer", {
+            state: "warn",
+            value: "Bunyi",
+            sub: "Alarm",
+            badge: "Alarm menyala",
+        });
+    } else {
+        setCard("buzzer", {
+            state: "safe",
+            value: "Mati",
+            sub: "Alarm",
+            badge: "Standby",
+        });
+    }
+}
+
+// Notification state from the firmware: 0 none, 1 sending, 2 sent, 3 failed.
+// "Sent" means Telegram accepted the message; it cannot prove anyone read it.
+export function updateNotifUI(flame, notif) {
+    if (flame === 0) {
+        setCard("notif", {
+            state: "safe",
+            value: "—",
+            sub: "Telegram",
+            badge: "Tidak ada api",
+        });
+    } else if (notif === 2) {
+        setCard("notif", {
+            state: "safe",
+            value: "Terkirim",
+            sub: "Telegram",
+            badge: "Pesan diterima Telegram",
+        });
+    } else if (notif === 1) {
+        setCard("notif", {
+            state: "warn",
+            value: "Mengirim…",
+            sub: "Telegram",
+            badge: "Sedang dikirim",
+        });
+    } else {
+        setCard("notif", {
+            state: "danger",
+            value: "Belum terkirim",
+            sub: "Telegram",
+            badge: notif === 3 ? "Gagal, mencoba ulang" : "Menunggu pengiriman",
+        });
+    }
+}
+
 /**
  * The ESP32 is not sending. Never show its last reading as if it were live:
  * a stale "Aman" on a fire monitor is worse than no answer.
@@ -103,19 +182,34 @@ export function updateStaleUI(timestamp) {
         sub: since,
         badge: "Sensor tidak terhubung",
     });
-    setCard("pump", {
-        state: "stale",
-        value: "—",
-        sub: since,
-        badge: "Status tidak diketahui",
-    });
+    for (const [prefix, label] of [
+        ["angle", "Sudut api"],
+        ["pump", "Pompa"],
+        ["buzzer", "Buzzer"],
+        ["notif", "Notifikasi"],
+    ]) {
+        setCard(prefix, {
+            state: "stale",
+            value: "—",
+            sub: since,
+            badge: `${label} tidak diketahui`,
+        });
+    }
 }
+
+const HISTORY_COLS = 6;
+const NOTIF_LABEL = { 1: "Mengirim", 2: "Terkirim", 3: "Gagal" };
 
 function setHistoryNote(message) {
     const histEl = document.getElementById("hist");
     if (!histEl) return;
-    histEl.innerHTML = '<tr><td colspan="3" class="cell-note"></td></tr>';
+    histEl.innerHTML = `<tr><td colspan="${HISTORY_COLS}" class="cell-note"></td></tr>`;
     histEl.querySelector("td").textContent = message;
+}
+
+function setHistorySummary(message) {
+    const el = document.getElementById("hist-note");
+    if (el) setText(el, message);
 }
 
 export function updateHistoryUI(history) {
@@ -123,21 +217,44 @@ export function updateHistoryUI(history) {
     if (!histEl) return;
 
     if (!history || !history.length) {
+        setHistorySummary("Belum ada riwayat tersimpan.");
         setHistoryNote(
             "Belum ada data. Riwayat muncul setelah ESP32 mengirim pembacaan pertama."
         );
         return;
     }
 
-    histEl.innerHTML = history
-        .slice(-10)
-        .reverse()
+    const rows = history.slice().reverse();
+    const late = rows.filter((r) => r.backfilled).length;
+    setHistorySummary(
+        `${rows.length} pembacaan terakhir, terbaru di atas.` +
+        (late
+            ? ` ${late} di antaranya direkam saat ESP32 offline dan dikirim setelah tersambung kembali.`
+            : "")
+    );
+
+    histEl.innerHTML = rows
         .map((r) => {
             const fire = r.flame !== 0;
+            const tag = r.backfilled
+                ? ' <span class="tag" title="Direkam saat ESP32 offline, dikirim setelah tersambung">offline</span>'
+                : "";
             const flameCell = fire
                 ? '<td class="cell-alert">Api</td>'
                 : "<td>Aman</td>";
-            return `<tr><td>${formatTime(r.timestamp)}</td>${flameCell}<td>${r.pump ? "Aktif" : "Standby"}</td></tr>`;
+            const angleCell = fire && hasAngle(r.fire_angle)
+                ? `<td>${r.fire_angle}°</td>`
+                : "<td>—</td>";
+            let notifCell = "<td>—</td>";
+            if (fire) {
+                const label = NOTIF_LABEL[r.notif] || "Belum";
+                notifCell = r.notif === 2
+                    ? `<td>${label}</td>`
+                    : `<td class="cell-alert">${label}</td>`;
+            }
+            return `<tr><td>${formatTime(r.timestamp)}${tag}</td>${flameCell}${angleCell}` +
+                `<td>${r.pump ? "Aktif" : "Standby"}</td>` +
+                `<td>${r.buzzer ? "Bunyi" : "Mati"}</td>${notifCell}</tr>`;
         })
         .join("");
 }
