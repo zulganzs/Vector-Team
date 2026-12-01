@@ -1,7 +1,10 @@
-// When the dashboard is served locally (run.bat on localhost:3000), talk to the
-// local backend instead of the deployed Railway API. Deployed builds (Vercel)
-// keep using the production URL.
-const API_BASE_URL = ["localhost", "127.0.0.1"].includes(location.hostname)
+// When the dashboard is served locally (run.bat), opened as localhost or through a
+// private network address (e.g. from a phone), talk to the server that served
+// it. Deployed builds (Vercel) keep using the production URL.
+const isLocal = /^(localhost|127\.0\.0\.1|(10|192\.168|172\.(1[6-9]|2\d|3[01]))(\.\d{1,3})+)$/
+    .test(location.hostname);
+
+const API_BASE_URL = isLocal
     ? location.origin
     : "https://testing-production-3853.up.railway.app";
 

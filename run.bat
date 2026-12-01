@@ -6,14 +6,15 @@ REM ============================================================
 REM  KODE_FINAL - Windows Setup & Run Script
 REM
 REM  Usage:
-REM    run.bat          Install dependencies, start backend, open browser
+REM    run.bat          Install dependencies, point the firmware at this PC,
+REM                     start backend, open browser
 REM    run.bat --check  CI mode: install dependencies, verify server boots
 REM ============================================================
 
 pushd "%~dp0SoftDev\backend" || goto :fail
 
 echo.
-echo [1/4] Checking Node.js installation...
+echo [1/5] Checking Node.js installation...
 where node >nul 2>nul
 if errorlevel 1 (
     echo [ERROR] Node.js is not installed.
@@ -24,7 +25,7 @@ for /f "delims=" %%v in ('node --version') do set "NODE_VERSION=%%v"
 echo        Found Node.js %NODE_VERSION%
 echo.
 
-echo [2/4] Installing backend dependencies. This may take a minute...
+echo [2/5] Installing backend dependencies. This may take a minute...
 call npm install --no-audit --no-fund
 if errorlevel 1 (
     echo [ERROR] npm install failed.
@@ -35,7 +36,7 @@ if errorlevel 1 (
 )
 echo.
 
-echo [3/4] Preparing .env configuration...
+echo [3/5] Preparing .env configuration...
 if exist ".env" (
     echo        Existing .env found - keeping it.
     goto :env_ready
@@ -50,7 +51,12 @@ echo.
 
 if /i "%~1"=="--check" goto :ci_check
 
-echo [4/4] Starting server - backend API + frontend dashboard on http://localhost:3000 ...
+echo [4/5] Updating ESP32 firmware for this computer's network...
+node "..\..\scripts\setup-local.js"
+if errorlevel 1 echo        Continuing - the server will still start.
+echo.
+
+echo [5/5] Starting server - backend API + frontend dashboard on http://localhost:3000 ...
 echo        Keep this window open. Press Ctrl+C to stop the server.
 echo.
 start "" cmd /c "ping -n 4 127.0.0.1 >nul & start http://localhost:3000"
@@ -62,7 +68,7 @@ REM  CI CHECK MODE - executed by GitHub Actions on windows-latest
 REM  Boots the server, polls /api/health, then shuts down cleanly.
 REM ------------------------------------------------------------
 :ci_check
-echo [4/4] CI mode: booting server and polling /api/health ...
+echo [5/5] CI mode: booting server and polling /api/health ...
 powershell -NoProfile -Command "$p = Start-Process -FilePath 'node' -ArgumentList 'server.js' -PassThru -RedirectStandardOutput 'server-out.log' -RedirectStandardError 'server-err.log'; Set-Content -Path '.server.pid' -Value $p.Id"
 set /a POLL_TRIES=0
 

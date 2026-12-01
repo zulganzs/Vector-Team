@@ -389,12 +389,17 @@ void cloudTask(void* parameter) {
     int code = -1;
     if (xSemaphoreTake(httpsLock, pdMS_TO_TICKS(10000)) == pdTRUE) {
       {
-        WiFiClientSecure client;
-        client.setInsecure(); // Prototipe: sertifikat tidak diverifikasi.
+        // https:// untuk server cloud, http:// untuk server lokal (run.bat)
+        WiFiClientSecure secureClient;
+        WiFiClient plainClient;
+        secureClient.setInsecure(); // Prototipe: sertifikat tidak diverifikasi.
         HTTPClient http;
         http.setConnectTimeout(4000);
         http.setTimeout(4000);
-        if (http.begin(client, url)) {
+        bool begun = url.startsWith("https://")
+                       ? http.begin(secureClient, url)
+                       : http.begin(plainClient, url);
+        if (begun) {
           http.addHeader("Content-Type", "application/json");
           http.addHeader("x-api-key", API_KEY);
           code = http.POST(body);
