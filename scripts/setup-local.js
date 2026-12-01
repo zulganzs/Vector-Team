@@ -1,5 +1,5 @@
 // Points the ESP32 firmware at this computer: writes BACKEND_URL (LAN IP) and
-// API_KEY (from SoftDev/backend/.env) into IS/KODE_FINAL_CLOUD.ino.
+// API_KEY (from SoftDev/backend/.env) into KODE_FINAL_CLOUD.ino under IS/.
 // Called by run.bat. Pick the address yourself with:  set LOCAL_IP=192.168.x.x
 'use strict';
 const fs = require('fs');
@@ -8,7 +8,12 @@ const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
 const ENV_FILE = path.join(ROOT, 'SoftDev', 'backend', '.env');
-const INO_FILE = path.join(ROOT, 'IS', 'KODE_FINAL_CLOUD.ino');
+// The Arduino IDE requires a sketch to sit in a folder of the same name and
+// offers to move it there, so the firmware may be in either place.
+const INO_FILES = [
+  path.join(ROOT, 'IS', 'KODE_FINAL_CLOUD.ino'),
+  path.join(ROOT, 'IS', 'KODE_FINAL_CLOUD', 'KODE_FINAL_CLOUD.ino')
+];
 
 const PRIVATE_IP = /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/;
 const VIRTUAL_NIC = /vethernet|virtual|vmware|vbox|wsl|hyper-v|docker|vpn|tailscale|zerotier|loopback|bluetooth|^utun|^bridge/i;
@@ -64,21 +69,32 @@ function main() {
   }
 
   const url = `http://${ip}:${port}`;
-  const before = fs.readFileSync(INO_FILE, 'utf8');
-  const after = setDefine(setDefine(before, 'BACKEND_URL', url), 'API_KEY', apiKey);
-  if (after !== before) fs.writeFileSync(INO_FILE, after);
+  const sketches = INO_FILES.filter((file) => fs.existsSync(file));
+  if (!sketches.length) {
+    throw new Error('KODE_FINAL_CLOUD.ino not found in IS or IS\\KODE_FINAL_CLOUD');
+  }
+  let changed = false;
+  for (const file of sketches) {
+    const before = fs.readFileSync(file, 'utf8');
+    const after = setDefine(setDefine(before, 'BACKEND_URL', url), 'API_KEY', apiKey);
+    if (after !== before) {
+      fs.writeFileSync(file, after);
+      changed = true;
+    }
+  }
 
+  for (const file of sketches) console.log(`       Sketch: ${file}`);
   console.log(`       Firmware BACKEND_URL = ${url}`);
   console.log('       Firmware API_KEY     = same as SoftDev/backend/.env');
   if (!process.env.LOCAL_IP && candidates.length > 1) {
     console.log('       Other addresses found (set LOCAL_IP to override):');
     for (const c of candidates.slice(1)) console.log(`         ${c.address}  ${c.name}`);
   }
-  console.log(after !== before
+  console.log(changed
     ? '       [ACTION] Firmware changed - UPLOAD it to the ESP32 with Arduino IDE.'
     : '       Firmware unchanged since last run.');
   console.log(`       Phone dashboard (same Wi-Fi): ${url}`);
-  console.log('       Do NOT commit IS/KODE_FINAL_CLOUD.ino with these values.');
+  console.log('       Do NOT commit KODE_FINAL_CLOUD.ino with these values.');
 }
 
 if (require.main === module) {
