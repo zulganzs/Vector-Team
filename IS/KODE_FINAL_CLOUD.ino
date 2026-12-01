@@ -9,11 +9,11 @@
 // ================= WIFI, TELEGRAM, CLOUD =================
 #define WIFI_SSID     "apa nyak"
 #define WIFI_PASSWORD "gataunyak"
-#define BOT_TOKEN     "TOKEN_BARU_DARI_BOTFATHER"
-#define CHAT_ID       "1108923890"
+#define BOT_TOKEN     "8935109022:AAGh4SnSxs8YATreCu88T-bWO4xm47JbfmY"
+#define CHAT_ID       "5574789030"
 // Backend dashboard (SoftDev/backend). Isi API_KEY sama dengan API_KEY di server.
-#define BACKEND_URL   "https://testing-production-3853.up.railway.app"
-#define API_KEY       "ISI_API_KEY_BACKEND"
+#define BACKEND_URL   "http://10.60.20.130:3000"
+#define API_KEY       "KODE_IOT_SECRET_KEY_2024"
 // ================= PIN =================
 #define FLAME_PIN   13  // KY-026 D0
 #define FLAME_A_PIN 34  // KY-026 A0 (hanya untuk monitoring)
@@ -88,6 +88,8 @@ unsigned long lastDebugAt = 0;
 struct TelegramEvent {
   bool fire;
   int angle;
+  bool startup;          // true = pesan "sistem aktif"
+  unsigned long detik;   // detik sejak boot saat kejadian
 };
 QueueHandle_t telegramQueue = nullptr;
 SemaphoreHandle_t httpsLock = nullptr;   // satu koneksi TLS pada satu waktu (hemat RAM)
@@ -331,10 +333,28 @@ void telegramTask(void* parameter) {
   TelegramEvent event;
   for (;;) {
     if (xQueueReceive(telegramQueue, &event, portMAX_DELAY) == pdTRUE) {
-      String pesan = event.fire
-        ? "BAHAYA! Api terdeteksi. Sudut: " +
-          String(event.angle) + " derajat."
-        : "Api tidak terdeteksi. Pompa dimatikan, scanner lanjut.";
+      String pesan;
+      if (event.startup) {
+        pesan = "🟢 [SISTEM AKTIF]\n\n"
+                "Smart Fire Detection siap beroperasi.\n\n"
+                "📡 IP Web Monitor: http://" + WiFi.localIP().toString();
+      } else if (event.fire) {
+        pesan = "🚨🔥 [ALERT KEBAKARAN]\n\n"
+                "Api terdeteksi!\n\n"
+                "📊 Detail Sensor:\n"
+                "• Posisi Api: " + String(event.angle) + "°\n"
+                "• Pompa: Aktif\n\n"
+                "⚠️ Mohon segera lakukan pengecekan!\n"
+                "🕐 Waktu: " + String(event.detik) + " detik sejak boot";
+      } else {
+        pesan = "✅ [KONDISI AMAN]\n\n"
+                "Api sudah tidak terdeteksi.\n\n"
+                "📊 Detail Sensor:\n"
+                "• Posisi Api Terakhir: " + String(event.angle) + "°\n"
+                "• Pompa: Mati\n"
+                "• Scanner: Kembali memindai\n\n"
+                "🕐 Waktu: " + String(event.detik) + " detik sejak boot";
+      }
       bool ok = kirimTelegram(pesan);
       // Hanya pesan api yang mengubah status; jangan timpa jika api sudah padam
       if (event.fire && notifStatus == NOTIF_PENDING) {
@@ -350,7 +370,7 @@ void requestNotification(bool fire, int angle) {
   }
   // Jangan turunkan status SENT menjadi PENDING saat pesan ulang berkala
   if (fire && notifStatus != NOTIF_SENT) notifStatus = NOTIF_PENDING;
-  TelegramEvent event = {fire, angle};
+  TelegramEvent event = {fire, angle, false, millis() / 1000};
   if (xQueueSend(telegramQueue, &event, 0) != pdTRUE && fire &&
       notifStatus == NOTIF_PENDING) {
     notifStatus = NOTIF_FAILED;
@@ -663,6 +683,12 @@ void loop() {
       Serial.print("Dashboard: http://");
       Serial.println(WiFi.localIP());
       ipPrinted = true;
+      // Pesan "sistem aktif" dikirim sekali setiap boot
+      static bool startupQueued = false;
+      if (!startupQueued && telegramQueue != nullptr) {
+        TelegramEvent event = {false, 0, true, millis() / 1000};
+        startupQueued = xQueueSend(telegramQueue, &event, 0) == pdTRUE;
+      }
     }
   } else {
     ipPrinted = false;
